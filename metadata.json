@@ -1,0 +1,6 @@
+{
+  "name": "CuboFrutas Arena",
+  "description": "Juego de combate 3D voxel estilo Roblox y Minecraft con frutas elementales balanceadas, multijugador local para 2 jugadores, modo vs CPU y guardado local de progreso.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

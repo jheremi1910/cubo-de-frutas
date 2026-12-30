@@ -19,6 +19,8 @@ interface TouchControlsProps {
   onCameraZoom: (deltaDist: number) => void;
   onCameraReset: () => void;
   onAction: (action: CombatAction, slot?: AbilitySlot) => void;
+  onSkillHoldStart?: (slot: AbilitySlot) => void;
+  onSkillHoldEnd?: (slot: AbilitySlot) => void;
   interruptToken?: number;
 }
 
@@ -29,6 +31,8 @@ export function TouchControls({
   onCameraZoom,
   onCameraReset,
   onAction,
+  onSkillHoldStart,
+  onSkillHoldEnd,
   interruptToken = 0,
 }: TouchControlsProps) {
   const fruit = FRUITS[localFighter.fruitId];
@@ -40,11 +44,13 @@ export function TouchControls({
   const camPointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const prevPinchDist = useRef<number | null>(null);
 
-  // Hold-and-release state for fruit skill buttons ONLY (Z/X/C/V/B)
+  // Hold-and-release state for fruit skill buttons ONLY (Z/X/C/V/F)
   const heldSkillPointers = useRef<Map<number, AbilitySlot>>(new Map());
   const [heldSkillSlots, setHeldSkillSlots] = useState<Partial<Record<AbilitySlot, boolean>>>({});
   const onActionRef = useRef(onAction);
   onActionRef.current = onAction;
+  const onSkillHoldEndRef = useRef(onSkillHoldEnd);
+  onSkillHoldEndRef.current = onSkillHoldEnd;
   const lastInterruptRef = useRef(interruptToken);
 
   useEffect(() => {
@@ -55,7 +61,8 @@ export function TouchControls({
     heldSkillPointers.current.clear();
     setHeldSkillSlots({});
     for (const slot of slots) {
-      onActionRef.current('skill', slot);
+      if (onSkillHoldEndRef.current) onSkillHoldEndRef.current(slot);
+      else onActionRef.current('skill', slot);
     }
   }, [interruptToken]);
 
@@ -70,6 +77,7 @@ export function TouchControls({
     e.currentTarget.setPointerCapture(e.pointerId);
     heldSkillPointers.current.set(e.pointerId, slot);
     syncHeldSkills();
+    onSkillHoldStart?.(slot);
   };
 
   const handleSkillUp = (slot: AbilitySlot, e: React.PointerEvent<HTMLButtonElement>) => {
@@ -79,7 +87,8 @@ export function TouchControls({
     heldSkillPointers.current.delete(e.pointerId);
     syncHeldSkills();
     if (held === slot) {
-      onAction('skill', slot);
+      if (onSkillHoldEnd) onSkillHoldEnd(slot);
+      else onAction('skill', slot);
     }
   };
 
@@ -177,7 +186,7 @@ export function TouchControls({
       />
 
       {/* Camera Zoom & Reset Compact Controls (Right middle-top) */}
-      <div className="absolute right-3 top-24 flex flex-col gap-1.5 pointer-events-auto">
+      <div className="absolute right-[max(0.75rem,env(safe-area-inset-right))] top-[max(5.5rem,calc(env(safe-area-inset-top)+4rem))] flex flex-col gap-1.5 pointer-events-auto">
         <button
           type="button"
           onClick={() => onCameraZoom(-2.5)}
@@ -212,10 +221,10 @@ export function TouchControls({
         onPointerUp={handleStickUp}
         onPointerCancel={handleStickUp}
         style={{ touchAction: 'none' }}
-        className="absolute left-5 bottom-8 w-32 h-32 rounded-full bg-slate-950/55 border-2 border-white/25 flex items-center justify-center pointer-events-auto"
+        className="absolute left-[max(1.25rem,env(safe-area-inset-left))] bottom-[max(1.5rem,env(safe-area-inset-bottom))] w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-slate-950/55 border-2 border-white/25 flex items-center justify-center pointer-events-auto"
       >
         <div
-          className="w-14 h-14 rounded-full bg-white/85 border-2 border-slate-900 shadow-lg pointer-events-none"
+          className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-white/85 border-2 border-slate-900 shadow-lg pointer-events-none"
           style={{
             transform: `translate(${knobOffset.x}px, ${knobOffset.y}px)`,
           }}
@@ -224,9 +233,59 @@ export function TouchControls({
 
       {/* Right Action Pad: Fruit Skills + Combat Buttons */}
       <div
-        className="absolute right-4 bottom-6 flex flex-col items-end gap-2 pointer-events-auto"
+        className="absolute right-[max(0.75rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] flex flex-col items-end gap-1.5 sm:gap-2 pointer-events-auto"
         style={{ touchAction: 'none' }}
       >
+        {/* Optional Lightning Orbs / Magma-Luz Mode Row */}
+        {(localFighter.fruitId === 'relampago' ||
+          localFighter.fruitId === 'magma' ||
+          localFighter.fruitId === 'luz' ||
+          localFighter.fruitId === 'arena') && (
+          <div className="flex items-center gap-2">
+            {localFighter.fruitId === 'relampago' && localFighter.lightningMaxOrbs !== undefined && (
+              <div className="flex items-center gap-1.5 bg-slate-950/85 border border-yellow-400/60 px-2.5 py-1 rounded-xl">
+                {Array.from({ length: localFighter.lightningMaxOrbs }).map((_, idx) => (
+                  <span
+                    key={idx}
+                    className={`w-2.5 h-2.5 rounded-full border ${
+                      idx < (localFighter.lightningOrbs ?? 0)
+                        ? 'bg-yellow-300 border-white'
+                        : 'bg-slate-900 border-slate-600'
+                    }`}
+                  />
+                ))}
+                <span className="text-[10px] font-mono-nums font-bold text-yellow-200 ml-0.5">
+                  {localFighter.lightningOrbs ?? 0}/{localFighter.lightningMaxOrbs}
+                </span>
+              </div>
+            )}
+            {(localFighter.fruitId === 'magma' ||
+              localFighter.fruitId === 'luz' ||
+              localFighter.fruitId === 'arena') && (
+              <button
+                type="button"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onAction('toggle_awakening');
+                }}
+                className={`px-2.5 py-1 rounded-xl border text-[10px] font-bold cursor-pointer ${
+                  localFighter.awakened
+                    ? 'bg-amber-400 border-white text-slate-950'
+                    : 'bg-slate-950/85 border-slate-600 text-slate-200'
+                }`}
+              >
+                {localFighter.fruitId === 'magma' || localFighter.fruitId === 'arena'
+                  ? localFighter.awakened
+                    ? 'G · Despertado'
+                    : 'G · Base'
+                  : localFighter.awakened
+                  ? 'G · Mejorado'
+                  : 'G · Base'}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Row 1: Z / X / C Fruit Skills */}
         <div className="flex items-center gap-2">
           {(['Z', 'X', 'C'] as const).map((slot) => {
@@ -242,7 +301,7 @@ export function TouchControls({
                 onPointerUp={(e) => handleSkillUp(slot, e)}
                 onPointerCancel={handleSkillCancel}
                 aria-label={`${slot}: ${ab.name}`}
-                className={`w-12 h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform cursor-pointer ${
+                className={`w-11 h-11 sm:w-12 sm:h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform cursor-pointer ${
                   isHeld ? 'scale-90 ring-2 ring-white' : ''
                 }`}
                 style={{
@@ -271,7 +330,7 @@ export function TouchControls({
               onAction('haki');
             }}
             aria-label="Haki de Visión"
-            className={`w-12 h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform active:scale-95 cursor-pointer ${
+            className={`w-11 h-11 sm:w-12 sm:h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform active:scale-95 cursor-pointer ${
               localFighter.hakiActive
                 ? 'bg-sky-500 border-white text-slate-950'
                 : localFighter.hakiDodges > 0
@@ -292,7 +351,7 @@ export function TouchControls({
               onAction('flash_step');
             }}
             aria-label="Paso Instantáneo"
-            className={`w-12 h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform active:scale-95 cursor-pointer ${
+            className={`w-11 h-11 sm:w-12 sm:h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform active:scale-95 cursor-pointer ${
               localFighter.flashStepCooldown <= 0 && localFighter.energy >= 200
                 ? 'bg-slate-900/90 border-cyan-400 text-cyan-200'
                 : 'bg-slate-950/85 border-slate-700 text-slate-500'
@@ -309,9 +368,11 @@ export function TouchControls({
           {(['V', 'B'] as const).map((slot) => {
             const ab = fruit.abilities[slot];
             const cd = localFighter.cooldowns[slot];
-            const ready = cd <= 0 && localFighter.energy >= ab.energyCost;
             const isUlt = slot === 'V';
+            const noOrbs = localFighter.fruitId === 'relampago' && slot === 'B' && (localFighter.lightningOrbs ?? 0) < 1;
+            const ready = cd <= 0 && localFighter.energy >= ab.energyCost && !noOrbs;
             const isHeld = Boolean(heldSkillSlots[slot]);
+            const label = slot === 'B' ? 'F' : slot;
             return (
               <button
                 key={slot}
@@ -319,8 +380,8 @@ export function TouchControls({
                 onPointerDown={(e) => handleSkillDown(slot, e)}
                 onPointerUp={(e) => handleSkillUp(slot, e)}
                 onPointerCancel={handleSkillCancel}
-                aria-label={`${slot}: ${ab.name}`}
-                className={`w-12 h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform cursor-pointer ${
+                aria-label={`${label}: ${ab.name}`}
+                className={`w-11 h-11 sm:w-12 sm:h-12 rounded-2xl border-2 flex flex-col items-center justify-center font-mono-nums transition-transform cursor-pointer ${
                   isHeld ? 'scale-90 ring-2 ring-white' : ''
                 }`}
                 style={{
@@ -334,10 +395,10 @@ export function TouchControls({
                 }}
               >
                 <span className="text-xs font-extrabold leading-none">
-                  {cd > 0 ? cd.toFixed(1) : slot}
+                  {cd > 0 ? cd.toFixed(1) : label}
                 </span>
                 <span className="text-[9px] font-bold mt-0.5 leading-none">
-                  {isUlt ? 'ULT' : 'MOV'}
+                  {isUlt ? 'ULT' : noOrbs ? '0⚡' : 'MOV'}
                 </span>
               </button>
             );

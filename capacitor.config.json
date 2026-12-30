@@ -1,0 +1,15 @@
+{
+  "appId": "com.jheremi1910.cubofrutas",
+  "appName": "CuboFrutas Arena",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#020617",
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
+  }
+}

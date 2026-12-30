@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Flame, Shield, Snowflake, Sparkles, Sun, X, Zap } from 'lucide-react';
+import { Flame, Shield, Snowflake, Sparkles, Sun, Wind, X, Zap } from 'lucide-react';
 import { FRUIT_ORDER, FRUITS } from '../game/fruits';
 import { masteryXpForNext } from '../game/storage';
 import { ABILITY_SLOTS, FruitId, SaveSlotData } from '../game/types';
@@ -25,6 +25,8 @@ export function FruitIcon({ id, className = 'w-5 h-5' }: { id: FruitId; classNam
       return <Sparkles className={className} />;
     case 'luz':
       return <Sun className={className} />;
+    case 'arena':
+      return <Wind className={className} />;
   }
 }
 

@@ -43,6 +43,8 @@ const FLASH_STEP_COOLDOWN = 12.0;
 const FLASH_STEP_ENERGY_COST = 200;
 const HAKI_MAX_DODGES = 12;
 const HAKI_RECHARGE_SEC = 4.5;
+const LIGHTNING_MAX_ORBS = 4;
+const LIGHTNING_ORB_RECHARGE_SEC = 4.0;
 const REGEN_INTERVAL = 0.5;
 const HP_REGEN_AMOUNT = 100;
 const ENERGY_REGEN_AMOUNT = 100;
@@ -55,6 +57,16 @@ const MIN_DAMAGE = 150;
 const MATCH_DURATION_SEC = 150;
 const MAX_PLAYERS = 4;
 const TICK_MS = 50; // 20 Hz authoritative server tick
+
+type ServerMovementMode =
+  | 'none'
+  | 'ice_skate'
+  | 'magma_floor'
+  | 'magma_mount'
+  | 'light_flight'
+  | 'fire_flight'
+  | 'sand_tornado_flight'
+  | 'sand_flight_base';
 
 interface ServerFighter {
   id: string;
@@ -80,6 +92,8 @@ interface ServerFighter {
   onGround: boolean;
   isBlocking: boolean;
   inputMoveX: number;
+  inputMoveY: number;
+  inputHoldSkill: boolean;
   inputMoveZ: number;
   inputAimYaw: number;
   inputAimX?: number;
@@ -109,6 +123,18 @@ interface ServerFighter {
   burnSourceId: string | null;
   slowTimer: number;
   freezeTimer: number;
+  rootTimer: number;
+  flightTimer: number;
+  flightTrailTimer: number;
+  flightMode: ServerMovementMode;
+  skateTimer: number;
+  magmaFloorTimer: number;
+  trailTickTimer: number;
+  wetTimer: number;
+  lightningOrbs: number;
+  lightningOrbRechargeTimer: number;
+  lightningOrbHitAccum: number;
+  awakened: boolean;
   shieldTimer: number;
   giantTimer: number;
   heatStacks: number;      // Llama passive (0..3)
@@ -139,6 +165,14 @@ interface ServerProjectile {
   delay?: number;
   explodeRadius?: number;
   burnTickDamage?: number;
+  spawnPoolRadius?: number;
+  stunDuration?: number;
+  breaksGuard?: boolean;
+  breaksHaki?: boolean;
+  launchUp?: boolean;
+  isDeepSandOrb?: boolean;
+  isSandCoffin?: boolean;
+  castId?: number;
 }
 
 interface ServerPool {
@@ -147,6 +181,50 @@ interface ServerPool {
   fruitId: FruitId;
   x: number;
   z: number;
+  radius: number;
+  life: number;
+  tickTimer: number;
+  damagePerTick: number;
+}
+
+interface ServerPendingBlast {
+  ownerId: string;
+  fruitId: FruitId;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  damage: number;
+  knockback: number;
+  statusEffect?: FruitAbility['statusEffect'];
+  statusDuration?: number;
+  bonusMult: number;
+  bonusTag?: string;
+  delay: number;
+  poolLife: number;
+  poolDamagePerTick: number;
+  rootDuration?: number;
+  colorHex?: number;
+  telegraph?: boolean;
+}
+
+interface ServerSandCoffin {
+  ownerId: string;
+  targetId: string;
+  baseY: number;
+  life: number;
+  maxLife: number;
+  damage: number;
+  knockback: number;
+}
+
+interface ServerSandTornado {
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
   radius: number;
   life: number;
   tickTimer: number;
@@ -165,6 +243,10 @@ interface ServerRoom {
   fighters: Map<string, ServerFighter>;
   projectiles: ServerProjectile[];
   pools: ServerPool[];
+  pendingBlasts: ServerPendingBlast[];
+  sandCoffins: ServerSandCoffin[];
+  sandTornadoes: ServerSandTornado[];
+  coffinCastHits: Set<number>;
   pendingEvents: NetVfxEvent[];
   timerSec: number;
   matchElapsed: number;
@@ -287,6 +369,8 @@ function createServerFighter(
     onGround: true,
     isBlocking: false,
     inputMoveX: 0,
+    inputMoveY: 0,
+    inputHoldSkill: false,
     inputMoveZ: 0,
     inputAimYaw: facing,
     cooldowns: { Z: 0, X: 0, C: 0, V: 0, B: 0 },
@@ -312,6 +396,18 @@ function createServerFighter(
     burnSourceId: null,
     slowTimer: 0,
     freezeTimer: 0,
+    rootTimer: 0,
+    flightTimer: 0,
+    flightTrailTimer: 0,
+    flightMode: 'none',
+    skateTimer: 0,
+    magmaFloorTimer: 0,
+    trailTickTimer: 0,
+    wetTimer: 0,
+    lightningOrbs: LIGHTNING_MAX_ORBS,
+    lightningOrbRechargeTimer: LIGHTNING_ORB_RECHARGE_SEC,
+    lightningOrbHitAccum: 0,
+    awakened: member.fruitId === 'arena',
     shieldTimer: 0,
     giantTimer: 0,
     heatStacks: 0,
@@ -360,13 +456,29 @@ function applyDamageServer(
   heavy: boolean,
   extraMult = 1.0,
   extraTag?: string,
-  burnTickDamage?: number
-): void {
-  if (room.status !== 'playing' || !defender.alive) return;
+  burnTickDamage?: number,
+  opts?: { breakGuard?: boolean; breakHaki?: boolean; launchUp?: boolean }
+): boolean {
+  if (room.status !== 'playing' || !defender.alive) return false;
 
   // Haki de Visión: dodges non-ultimate incoming attacks while active
   const bypassesHaki = rawDamage >= 4000;
-  if (defender.hakiActive && defender.hakiDodges > 0 && defender.freezeTimer <= 0 && !bypassesHaki) {
+  let hakiBrokenTag: string | undefined;
+  if (defender.hakiActive && opts?.breakHaki) {
+    defender.hakiActive = false;
+    defender.hakiDodges = Math.max(0, defender.hakiDodges - 1);
+    if (defender.hakiDodges <= 0) defender.hakiRechargeTimer = HAKI_RECHARGE_SEC;
+    hakiBrokenTag = 'ROMPE-INSTINTO';
+    room.pendingEvents.push({
+      type: 'damage_text',
+      x: defender.x,
+      y: defender.y + 3.4,
+      z: defender.z,
+      text: '¡ROMPE-INSTINTO!',
+      subText: `Haki ${defender.hakiDodges}/${HAKI_MAX_DODGES}`,
+      colorCss: '#fde047',
+    });
+  } else if (defender.hakiActive && defender.hakiDodges > 0 && defender.freezeTimer <= 0 && !bypassesHaki) {
     defender.hakiDodges -= 1;
     if (defender.hakiDodges <= 0) {
       defender.hakiActive = false;
@@ -396,7 +508,7 @@ function applyDamageServer(
       z: defender.z,
       sfxName: 'dash',
     });
-    return;
+    return false;
   }
 
   attacker.comboCount += 1;
@@ -411,20 +523,27 @@ function applyDamageServer(
   if (defender.fruitId === 'buda' && defender.hp < defender.maxHp * 0.5) {
     defFactor *= 0.88; // Inquebrantable under 50% HP
   }
-  if (defender.giantTimer > 0) defFactor *= 0.78;
+  if (defender.giantTimer > 0) defFactor *= 0.7;
   if (defender.shieldTimer > 0) defFactor *= 0.65;
 
-  const blocked = defender.isBlocking && defender.freezeTimer <= 0;
-  let pierceTag: string | undefined;
+  let blocked = defender.isBlocking && defender.freezeTimer <= 0;
+  let pierceTag: string | undefined = hakiBrokenTag;
   if (blocked) {
-    // Relámpago kinetic full-charge pierces 50% of block!
-    if (attacker.fruitId === 'relampago' && attacker.kineticCharge >= 100) {
+    if (opts?.breakGuard) {
+      blocked = false;
+      pierceTag = 'ROMPE-GUARDIA';
+    } else if (attacker.fruitId === 'relampago' && attacker.kineticCharge >= 100) {
       defFactor *= 0.7;
       attacker.kineticCharge = 0;
       pierceTag = 'ROMPE-ESCUDO';
     } else {
       defFactor *= 0.4;
     }
+  }
+
+  if (defender.fruitId === 'arena' && defender.wetTimer > 0) {
+    defFactor *= 1.25;
+    if (!pierceTag) pierceTag = 'AGUA +25%';
   }
 
   const total = Math.max(
@@ -444,7 +563,10 @@ function applyDamageServer(
     (defender.giantTimer > 0 ? 0.65 : 1.0);
   defender.vx += kbX * kbForce * kbScale;
   defender.vz += kbZ * kbForce * kbScale;
-  if (heavy && !blocked) {
+  if (opts?.launchUp) {
+    defender.vy = Math.max(defender.vy, 12.5);
+    defender.onGround = false;
+  } else if (heavy && !blocked) {
     defender.vy = Math.max(defender.vy, 4.8);
     defender.onGround = false;
   }
@@ -462,28 +584,52 @@ function applyDamageServer(
     } else if (statusEffect === 'slow' && statusDuration) {
       defender.slowTimer = Math.max(defender.slowTimer, statusDuration);
     } else if (statusEffect === 'freeze' && statusDuration) {
-      defender.freezeTimer = Math.max(defender.freezeTimer, statusDuration);
-    }
-
-    // Llama passive: build Heat stacks
-    if (attacker.fruitId === 'llama') {
-      attacker.heatStacks = Math.min(3, attacker.heatStacks + 1);
-    }
-    // Hielo passive: 2 frost stacks freeze target
-    if (attacker.fruitId === 'hielo') {
-      defender.frostStacks += 1;
-      defender.frostStackTimer = 4.0;
-      if (defender.frostStacks >= 2) {
-        defender.frostStacks = 0;
-        defender.freezeTimer = Math.max(defender.freezeTimer, 1.4);
+      if (defender.fruitId === 'llama') {
         room.pendingEvents.push({
           type: 'damage_text',
           x: defender.x,
           y: defender.y + 3.4,
           z: defender.z,
-          text: '¡CONGELADO!',
-          colorCss: '#38bdf8',
+          text: 'INMUNE',
+          subText: 'SIN CONGELACIÓN',
+          colorCss: '#fb923c',
         });
+      } else {
+        defender.freezeTimer = Math.max(defender.freezeTimer, statusDuration);
+      }
+    }
+
+    // Hielo passive: 2 frost stacks freeze target (Llama is immune); Arena gets wet penalty
+    if (attacker.fruitId === 'hielo') {
+      if (defender.fruitId === 'arena') {
+        defender.wetTimer = Math.max(defender.wetTimer, 3.0);
+      }
+      if (defender.fruitId === 'llama') {
+        defender.frostStacks = 0;
+        room.pendingEvents.push({
+          type: 'damage_text',
+          x: defender.x,
+          y: defender.y + 3.4,
+          z: defender.z,
+          text: 'INMUNE',
+          subText: 'SIN CONGELACIÓN',
+          colorCss: '#fb923c',
+        });
+      } else {
+        defender.frostStacks += 1;
+        defender.frostStackTimer = 4.0;
+        if (defender.frostStacks >= 2) {
+          defender.frostStacks = 0;
+          defender.freezeTimer = Math.max(defender.freezeTimer, 1.4);
+          room.pendingEvents.push({
+            type: 'damage_text',
+            x: defender.x,
+            y: defender.y + 3.4,
+            z: defender.z,
+            text: '¡CONGELADO!',
+            colorCss: '#38bdf8',
+          });
+        }
       }
     }
   }
@@ -556,16 +702,48 @@ function applyDamageServer(
     });
     checkRoomVictory(room);
   }
+  return !blocked;
 }
 
 function handleActionServer(
   room: ServerRoom,
   f: ServerFighter,
-  action: 'jump' | 'dash' | 'melee' | 'skill' | 'flash_step' | 'haki',
+  action: 'jump' | 'dash' | 'melee' | 'skill' | 'flash_step' | 'haki' | 'toggle_awakening',
   slot?: AbilitySlot,
-  manualAim?: { x: number; y: number; z: number }
+  manualAim?: { x: number; y: number; z: number },
+  chargeRatio = 0
 ): void {
   if (room.status !== 'playing' || !f.alive) return;
+
+  if (action === 'toggle_awakening') {
+    if (f.fruitId !== 'magma' && f.fruitId !== 'luz' && f.fruitId !== 'arena') return;
+    f.awakened = !f.awakened;
+    const label =
+      f.fruitId === 'magma' || f.fruitId === 'arena'
+        ? f.awakened
+          ? 'DESPERTADO'
+          : 'BASE'
+        : f.awakened
+        ? 'MEJORADO'
+        : 'BASE';
+    room.pendingEvents.push({
+      type: 'ring',
+      x: f.x,
+      y: f.y + 0.2,
+      z: f.z,
+      radius: 3.0,
+      colorHex: FRUITS[f.fruitId].hexPrimary,
+    });
+    room.pendingEvents.push({
+      type: 'damage_text',
+      x: f.x,
+      y: f.y + 3.2,
+      z: f.z,
+      text: label,
+      colorCss: f.fruitId === 'arena' ? '#fde68a' : f.fruitId === 'magma' ? '#fb923c' : '#fde047',
+    });
+    return;
+  }
 
   if (action === 'haki') {
     if (f.hakiActive) {
@@ -595,6 +773,7 @@ function handleActionServer(
   if (f.freezeTimer > 0) return;
 
   if (action === 'flash_step') {
+    if (f.rootTimer > 0) return;
     if (f.flashStepCooldown > 0 || f.energy < FLASH_STEP_ENERGY_COST) return;
     f.energy -= FLASH_STEP_ENERGY_COST;
     f.flashStepCooldown = FLASH_STEP_COOLDOWN;
@@ -650,6 +829,12 @@ function handleActionServer(
   }
 
   if (action === 'jump') {
+    if (f.rootTimer > 0) return;
+    if (f.flightTimer > 0) {
+      f.vy = Math.max(f.vy, 10.5);
+      f.onGround = false;
+      return;
+    }
     if (
       f.jumpsRemaining <= 0 ||
       f.energy < JUMP_ENERGY_COST ||
@@ -676,6 +861,7 @@ function handleActionServer(
   }
 
   if (action === 'dash') {
+    if (f.rootTimer > 0) return;
     if (f.dashCooldown > 0 || f.energy < DASH_ENERGY_COST) return;
     f.energy -= DASH_ENERGY_COST;
     f.dashCooldown = DASH_COOLDOWN;
@@ -701,29 +887,42 @@ function handleActionServer(
 
   if (action === 'melee') {
     if (f.meleeCooldown > 0) return;
-    f.meleeCooldown = 0.42;
+    const isGiantBuda = f.fruitId === 'buda' && f.giantTimer > 0;
+    const range = isGiantBuda ? 7.2 : f.fruitId === 'arena' ? 4.8 : f.fruitId === 'relampago' ? 6.5 : 3.8;
+    const dmg = isGiantBuda ? 1220 : f.fruitId === 'buda' || f.fruitId === 'magma' ? 980 : f.fruitId === 'arena' ? 930 : MELEE_DAMAGE;
+    f.meleeCooldown = f.fruitId === 'magma' ? 0.5 : 0.4;
     f.attackAnim = 0.24;
     room.pendingEvents.push({ type: 'sfx', x: f.x, y: f.y, z: f.z, sfxName: 'melee' });
-
-    const range = f.giantTimer > 0 ? 4.7 : 3.3;
+    let hitAny = false;
     for (const opp of room.fighters.values()) {
       if (opp.id === f.id || !opp.alive) continue;
       const dist = Math.hypot(opp.x - f.x, opp.z - f.z);
-      if (dist <= range && Math.abs(opp.y - f.y) < 3.0) {
+      if (dist <= range && Math.abs(opp.y - f.y) < (isGiantBuda ? 4.5 : 3.2)) {
         const len = Math.max(0.01, dist);
-        applyDamageServer(
+        const landed = applyDamageServer(
           room,
           f,
           opp,
-          MELEE_DAMAGE,
+          dmg,
           (opp.x - f.x) / len,
           (opp.z - f.z) / len,
-          5.8,
-          undefined,
-          undefined,
-          false
+          isGiantBuda ? 8.2 : 5.8,
+          f.fruitId === 'hielo' ? 'slow' : f.fruitId === 'magma' ? 'burn' : undefined,
+          f.fruitId === 'hielo' ? 1.8 : f.fruitId === 'magma' ? 2.0 : undefined,
+          isGiantBuda
         );
+        if (landed && f.fruitId === 'relampago') {
+          opp.rootTimer = Math.max(opp.rootTimer, 0.28);
+          hitAny = true;
+        }
         f.energy = Math.min(f.maxEnergy, f.energy + MELEE_ENERGY_GAIN);
+      }
+    }
+    if (hitAny && f.fruitId === 'relampago' && f.lightningOrbs < LIGHTNING_MAX_ORBS) {
+      f.lightningOrbHitAccum += 1;
+      if (f.lightningOrbHitAccum >= 2) {
+        f.lightningOrbHitAccum = 0;
+        f.lightningOrbs = Math.min(LIGHTNING_MAX_ORBS, f.lightningOrbs + 1);
       }
     }
     return;
@@ -733,6 +932,11 @@ function handleActionServer(
     const def = FRUITS[f.fruitId];
     const ab = def.abilities[slot];
     if (f.cooldowns[slot] > 0 || f.energy < ab.energyCost) return;
+    if (f.fruitId === 'relampago' && ab.effect === 'blink') {
+      if (f.lightningOrbs < 1) return;
+      f.lightningOrbs -= 1;
+    }
+    const cr = Math.max(0, Math.min(1, chargeRatio));
 
     f.energy -= ab.energyCost;
     f.cooldowns[slot] = ab.cooldown;
@@ -793,14 +997,8 @@ function handleActionServer(
     const dirZ = hLen > 0.001 ? dirZ3 / hLen : Math.cos(f.inputAimYaw);
     f.facing = Math.atan2(dirX, dirZ);
 
-    // Llama passive: consume 3 Heat stacks for +30% Ignición
     let baseBonusMult = 1.0;
     let bonusTag: string | undefined;
-    if (f.fruitId === 'llama' && f.heatStacks >= 3) {
-      f.heatStacks = 0;
-      baseBonusMult *= 1.3;
-      bonusTag = 'IGNICIÓN';
-    }
     // Luz passive: airborne bonus (+20%)
     if (f.fruitId === 'luz' && !f.onGround) {
       baseBonusMult *= 1.2;
@@ -878,6 +1076,67 @@ function handleActionServer(
           radius: ab.radius,
           damageMult: baseBonusMult,
         });
+      }
+    } else if (ab.effect === 'fire_sphere') {
+      room.pendingEvents.push({
+        type: 'fire_sphere',
+        x: f.x,
+        y: f.y + 1.35,
+        z: f.z,
+        radius: ab.radius,
+        duration: 1.15,
+        colorHex: def.hexPrimary,
+      });
+      room.pendingEvents.push({
+        type: 'ring',
+        x: f.x,
+        y: 0.14,
+        z: f.z,
+        radius: ab.radius,
+        colorHex: def.hexAccent,
+      });
+      room.pendingEvents.push({
+        type: 'particles',
+        x: f.x,
+        y: f.y + 1.35,
+        z: f.z,
+        colorHex: def.hexPrimary,
+        count: 14,
+      });
+      const hitRadius = ab.radius + 0.9;
+      for (const opp of room.fighters.values()) {
+        if (opp.id === f.id || !opp.alive) continue;
+        const dist = Math.hypot(opp.x - f.x, opp.z - f.z);
+        if (dist <= hitRadius && Math.abs(opp.y - f.y) < 3.0) {
+          const landed = applyDamageServer(
+            room,
+            f,
+            opp,
+            ab.damage,
+            0,
+            0,
+            0,
+            ab.statusEffect,
+            ab.statusDuration,
+            true,
+            baseBonusMult,
+            bonusTag
+          );
+          if (landed) {
+            opp.rootTimer = Math.max(opp.rootTimer, 1.5);
+            opp.vx = 0;
+            opp.vz = 0;
+            room.pendingEvents.push({
+              type: 'damage_text',
+              x: opp.x,
+              y: opp.y + 3.4,
+              z: opp.z,
+              text: '¡INMOVILIZADO!',
+              subText: '1.5s',
+              colorCss: '#f97316',
+            });
+          }
+        }
       }
     } else if (ab.effect === 'beam') {
       const isLlamaBeam = f.fruitId === 'llama' && slot === 'X';
@@ -1184,121 +1443,414 @@ function handleActionServer(
         count: 10,
       });
     } else if (ab.effect === 'flight_dash') {
-      const fdirX = Math.hypot(f.inputMoveX, f.inputMoveZ) > 0.1 ? f.inputMoveX : dirX;
-      const fdirZ = Math.hypot(f.inputMoveX, f.inputMoveZ) > 0.1 ? f.inputMoveZ : dirZ;
-      const flen = Math.max(0.01, Math.hypot(fdirX, fdirZ));
-      const nx = fdirX / flen;
-      const nz = fdirZ / flen;
-      f.vx = nx * 30;
-      f.vz = nz * 30;
-      f.vy = f.fruitId === 'buda' ? 8.5 : 3.2;
-      f.onGround = false;
-      f.dashTimer = 0.28;
-      f.facing = Math.atan2(nx, nz);
-      if (f.fruitId === 'llama') f.slowTimer = 0;
-      if (ab.statusEffect === 'shield') {
-        f.shieldTimer = Math.max(f.shieldTimer, ab.statusDuration ?? 1.4);
+      if (f.fruitId === 'llama') {
+        f.flightTimer = 4.0;
+        f.flightTrailTimer = 0;
+        f.slowTimer = 0;
+        f.onGround = false;
+        f.vy = Math.max(f.vy, 8.5);
+        room.pendingEvents.push({
+          type: 'ring',
+          x: f.x,
+          y: 0.14,
+          z: f.z,
+          radius: ab.radius,
+          colorHex: def.hexPrimary,
+        });
+        room.pendingEvents.push({
+          type: 'particles',
+          x: f.x,
+          y: f.y + 1.0,
+          z: f.z,
+          colorHex: def.hexAccent,
+          count: 12,
+        });
+        room.pendingEvents.push({
+          type: 'damage_text',
+          x: f.x,
+          y: f.y + 3.2,
+          z: f.z,
+          text: '¡VUELO!',
+          subText: '4s · VEL. ×2',
+          colorCss: '#f97316',
+        });
+        room.pendingEvents.push({ type: 'sfx', x: f.x, y: f.y, z: f.z, sfxName: 'dash' });
+      } else if (f.fruitId === 'hielo') {
+        f.skateTimer = 4.0;
+        f.flightMode = 'ice_skate';
+        f.slowTimer = 0;
+        f.trailTickTimer = 0;
+        room.pendingEvents.push({ type: 'ring', x: f.x, y: 0.14, z: f.z, radius: ab.radius, colorHex: 0x7dd3fc });
+        room.pendingEvents.push({ type: 'damage_text', x: f.x, y: f.y + 3.1, z: f.z, text: '¡PATINAJE!', colorCss: '#38bdf8' });
+      } else if (f.fruitId === 'magma') {
+        if (f.awakened) {
+          f.flightTimer = 3.2;
+          f.flightMode = 'magma_mount';
+          f.shieldTimer = Math.max(f.shieldTimer, 3.2);
+          f.onGround = false;
+          f.vy = Math.max(f.vy, 7.5);
+          room.pendingEvents.push({ type: 'damage_text', x: f.x, y: f.y + 3.2, z: f.z, text: '¡MONTURA!', colorCss: '#ea580c' });
+        } else {
+          f.magmaFloorTimer = 3.5;
+          f.flightMode = 'magma_floor';
+          f.shieldTimer = Math.max(f.shieldTimer, 1.8);
+          f.trailTickTimer = 0;
+          room.pools.push({ id: room.nextEntityId++, ownerId: f.id, fruitId: 'magma', x: f.x, z: f.z, radius: 2.8, life: 3.5, tickTimer: 0.1, damagePerTick: 220 });
+          room.pendingEvents.push({ type: 'damage_text', x: f.x, y: f.y + 3.1, z: f.z, text: '¡PISO MAGMA!', colorCss: '#fb923c' });
+        }
+      } else if (f.fruitId === 'luz') {
+        f.flightTimer = 4.0;
+        f.flightMode = 'light_flight';
+        f.onGround = false;
+        f.vy = Math.max(f.vy, 9.0);
+        room.pendingEvents.push({ type: 'ring', x: f.x, y: 0.14, z: f.z, radius: ab.radius, colorHex: def.hexPrimary });
+        room.pendingEvents.push({ type: 'damage_text', x: f.x, y: f.y + 3.2, z: f.z, text: f.awakened ? '¡VUELO ÁGIL!' : '¡VUELO LUZ!', colorCss: '#fde047' });
+      } else if (f.fruitId === 'arena') {
+        f.flightTimer = 4.2;
+        f.flightMode = f.awakened ? 'sand_tornado_flight' : 'sand_flight_base';
+        f.onGround = false;
+        f.vy = Math.max(f.vy, 8.2);
+        room.pendingEvents.push({ type: 'ring', x: f.x, y: 0.14, z: f.z, radius: ab.radius, colorHex: 0xfde68a });
+        room.pendingEvents.push({ type: 'damage_text', x: f.x, y: f.y + 3.2, z: f.z, text: f.awakened ? '¡TORNADO FLIGHT!' : '¡SAND FLIGHT!', colorCss: '#fde68a' });
+      } else {
+        const fdirX = Math.hypot(f.inputMoveX, f.inputMoveZ) > 0.1 ? f.inputMoveX : dirX;
+        const fdirZ = Math.hypot(f.inputMoveX, f.inputMoveZ) > 0.1 ? f.inputMoveZ : dirZ;
+        const flen = Math.max(0.01, Math.hypot(fdirX, fdirZ));
+        const nx = fdirX / flen;
+        const nz = fdirZ / flen;
+        f.vx = nx * 30;
+        f.vz = nz * 30;
+        f.vy = f.fruitId === 'buda' ? 20.5 : 3.2;
+        f.onGround = false;
+        f.dashTimer = 0.28;
+        f.facing = Math.atan2(nx, nz);
+        if (ab.statusEffect === 'shield') {
+          f.shieldTimer = Math.max(f.shieldTimer, ab.statusDuration ?? 1.4);
+        }
+        room.pendingEvents.push({
+          type: 'ring',
+          x: f.x,
+          y: 0.14,
+          z: f.z,
+          radius: ab.radius,
+          colorHex: def.hexPrimary,
+        });
+        if (ab.damage > 0) {
+          for (const opp of room.fighters.values()) {
+            if (opp.id === f.id || !opp.alive) continue;
+            const dist = Math.hypot(opp.x - f.x, opp.z - f.z);
+            if (dist <= ab.radius + 1.8) {
+              const landed = applyDamageServer(
+                room,
+                f,
+                opp,
+                ab.damage,
+                nx,
+                nz,
+                ab.knockback,
+                ab.statusEffect === 'shield' ? 'burn' : ab.statusEffect,
+                ab.statusDuration ?? 1.6,
+                f.fruitId === 'buda'
+              );
+              if (landed && f.fruitId === 'buda') {
+                opp.rootTimer = Math.max(opp.rootTimer, 0.6);
+              }
+            }
+          }
+        }
       }
-      room.pendingEvents.push({
-        type: 'ring',
-        x: f.x,
-        y: 0.14,
-        z: f.z,
+    } else if (ab.effect === 'sand_blade') {
+      const spd = 38;
+      room.projectiles.push({
+        id: room.nextEntityId++,
+        ownerId: f.id,
+        fruitId: f.fruitId,
+        ability: ab,
+        x: sx,
+        y: originY,
+        z: sz,
+        vx: dirX3 * spd,
+        vy: dirY3 * spd,
+        vz: dirZ3 * spd,
+        life: Math.max(0.9, ab.range / spd),
         radius: ab.radius,
-        colorHex: def.hexPrimary,
+        damageMult: baseBonusMult,
+        stunDuration: 0.75,
+        breaksGuard: true,
+        breaksHaki: true,
+        launchUp: true,
       });
-      if (ab.damage > 0) {
+    } else if (ab.effect === 'sand_coffin') {
+      const castId = room.nextEntityId++;
+      const baseYaw = Math.atan2(dirX, dirZ);
+      const horizScale = Math.max(0.01, Math.hypot(dirX3, dirZ3));
+      const spd = 29;
+      for (const offset of [-0.08, 0.08]) {
+        const ang = baseYaw + offset;
+        room.projectiles.push({
+          id: room.nextEntityId++,
+          ownerId: f.id,
+          fruitId: f.fruitId,
+          ability: ab,
+          x: sx,
+          y: originY,
+          z: sz,
+          vx: Math.sin(ang) * horizScale * spd,
+          vy: dirY3 * spd,
+          vz: Math.cos(ang) * horizScale * spd,
+          life: Math.max(0.85, ab.range / spd),
+          radius: ab.radius,
+          damageMult: baseBonusMult,
+          isSandCoffin: true,
+          castId,
+        });
+      }
+    } else if (ab.effect === 'sand_tornado') {
+      room.sandTornadoes.push({
+        ownerId: f.id,
+        x: f.x + dirX * 2.2,
+        y: Math.max(0, f.y - 0.1),
+        z: f.z + dirZ * 2.2,
+        vx: dirX * 11,
+        vz: dirZ * 11,
+        radius: ab.radius,
+        life: 3.2,
+        tickTimer: 0.05,
+        damagePerTick: ab.damage,
+      });
+      room.pendingEvents.push({ type: 'ring', x: f.x + dirX * 2.2, y: Math.max(0.18, f.y), z: f.z + dirZ * 2.2, radius: ab.radius * 0.85, colorHex: 0xfde68a });
+    } else if (ab.effect === 'deep_sand') {
+      const spd = 24;
+      room.projectiles.push({
+        id: room.nextEntityId++,
+        ownerId: f.id,
+        fruitId: f.fruitId,
+        ability: ab,
+        x: sx,
+        y: originY,
+        z: sz,
+        vx: dirX3 * spd,
+        vy: dirY3 * spd,
+        vz: dirZ3 * spd,
+        life: Math.max(0.85, ab.range / spd),
+        radius: 1.4,
+        damageMult: baseBonusMult,
+        isDeepSandOrb: true,
+      });
+    } else if (ab.effect === 'ice_wave') {
+      const hitSet = new Set<string>();
+      for (let i = 1; i <= 4; i++) {
+        const wx = f.x + dirX * (i * 3.2);
+        const wz = f.z + dirZ * (i * 3.2);
+        room.pendingEvents.push({ type: 'pillar', x: wx, y: 0, z: wz, radius: 1.5 + i * 0.28, height: 3.0 + i * 0.75, colorHex: 0x38bdf8 });
+        room.pendingEvents.push({ type: 'ring', x: wx, y: 0.14, z: wz, radius: ab.radius + i * 0.25, colorHex: 0xe0f2fe });
+        for (const opp of room.fighters.values()) {
+          if (opp.id === f.id || !opp.alive || hitSet.has(opp.id)) continue;
+          if (Math.hypot(opp.x - wx, opp.z - wz) <= ab.radius + 1.1 && Math.abs(opp.y - f.y) < 4.0) {
+            hitSet.add(opp.id);
+            applyDamageServer(room, f, opp, ab.damage, dirX, dirZ, ab.knockback, 'freeze', ab.statusDuration ?? 1.5, true, baseBonusMult, bonusTag);
+          }
+        }
+      }
+    } else if (ab.effect === 'pull_orb' || ab.effect === 'charge_sphere') {
+      const rmOrb = getRoomMap(room);
+      const px = Math.max(-rmOrb.halfX + 2, Math.min(rmOrb.halfX - 2, f.x + dirX * targetGroundDist));
+      const pz = Math.max(-rmOrb.halfZ + 2, Math.min(rmOrb.halfZ - 2, f.z + dirZ * targetGroundDist));
+      const scale = ab.effect === 'charge_sphere' ? 0.75 + cr * 0.65 : 1.0;
+      room.pendingBlasts.push({
+        ownerId: f.id,
+        fruitId: f.fruitId,
+        x: px,
+        y: 1.2,
+        z: pz,
+        radius: ab.radius * scale,
+        damage: Math.round(ab.damage * (ab.effect === 'charge_sphere' ? 0.8 + cr * 0.55 : 1.0)),
+        knockback: ab.knockback,
+        statusEffect: ab.statusEffect,
+        statusDuration: ab.statusDuration,
+        bonusMult: baseBonusMult,
+        bonusTag: ab.effect === 'charge_sphere' ? 'ESFERA VOLTAICA' : bonusTag,
+        delay: 0.45,
+        poolLife: 0,
+        poolDamagePerTick: 0,
+        rootDuration: ab.effect === 'pull_orb' ? 0.75 : 0.9,
+        colorHex: def.hexPrimary,
+        telegraph: true,
+      });
+      room.pendingEvents.push({ type: 'ring', x: px, y: 0.14, z: pz, radius: ab.radius * scale, colorHex: 0xfde047 });
+    } else if (ab.effect === 'charge_beam' || ab.effect === 'multi_dash_finisher') {
+      const isDash = ab.effect === 'multi_dash_finisher';
+      const endX = f.x + dirX * ab.range;
+      const endZ = f.z + dirZ * ab.range;
+      room.pendingEvents.push({ type: 'beam', x: sx, y: originY, z: sz, endX, endY: originY, endZ, radius: isDash ? 1.1 : ab.radius, colorHex: def.hexPrimary });
+      if (isDash) {
+        const rmD = getRoomMap(room);
+        const dest = resolveFighterMapCollision(rmD, endX, f.y, endZ, 0.72);
+        f.x = dest.x;
+        f.z = dest.z;
+      }
+      for (const opp of room.fighters.values()) {
+        if (opp.id === f.id || !opp.alive) continue;
+        const dSeg = Math.hypot(opp.x - (f.x + endX) * 0.5, opp.z - (f.z + endZ) * 0.5);
+        if (dSeg <= ab.range * 0.6 + ab.radius) {
+          applyDamageServer(room, f, opp, isDash ? Math.round(ab.damage * 2.2) : ab.damage * 2, dirX, dirZ, ab.knockback, ab.statusEffect, ab.statusDuration, true, baseBonusMult, bonusTag);
+        }
+      }
+    } else if (ab.effect === 'telegraph_strike' || ab.effect === 'meteor_rain') {
+      const rmT = getRoomMap(room);
+      const count = ab.effect === 'meteor_rain' ? 4 : 1;
+      for (let i = 0; i < count; i++) {
+        const ox = count === 1 ? 0 : (Math.random() - 0.5) * 8;
+        const oz = count === 1 ? 0 : (Math.random() - 0.5) * 8;
+        const px = Math.max(-rmT.halfX + 2, Math.min(rmT.halfX - 2, f.x + dirX * targetGroundDist + ox));
+        const pz = Math.max(-rmT.halfZ + 2, Math.min(rmT.halfZ - 2, f.z + dirZ * targetGroundDist + oz));
+        room.pendingEvents.push({ type: 'ring', x: px, y: 0.14, z: pz, radius: ab.radius * 0.9, colorHex: def.hexAccent });
+        room.pendingBlasts.push({
+          ownerId: f.id,
+          fruitId: f.fruitId,
+          x: px,
+          y: 0.8,
+          z: pz,
+          radius: ab.radius,
+          damage: ab.damage,
+          knockback: ab.knockback,
+          statusEffect: ab.statusEffect,
+          statusDuration: ab.statusDuration,
+          bonusMult: baseBonusMult,
+          bonusTag: ab.effect === 'telegraph_strike' ? 'JUICIO' : 'METEORO',
+          delay: 0.45 + i * 0.18,
+          poolLife: ab.effect === 'meteor_rain' ? 4.0 : 0,
+          poolDamagePerTick: ab.effect === 'meteor_rain' ? 280 : 0,
+          colorHex: def.hexPrimary,
+          telegraph: true,
+        });
+      }
+    } else if (ab.effect === 'ultimate_barrage') {
+      const rmUlt = getRoomMap(room);
+      if (f.fruitId === 'llama') {
+        let ux = Math.max(-rmUlt.halfX + 2, Math.min(rmUlt.halfX - 2, f.x + dirX * targetGroundDist));
+        let uz = Math.max(-rmUlt.halfZ + 2, Math.min(rmUlt.halfZ - 2, f.z + dirZ * targetGroundDist));
+        let baseY = 0;
+
+        if (botTarget) {
+          ux = Math.max(-rmUlt.halfX + 2, Math.min(rmUlt.halfX - 2, botTarget.x));
+          uz = Math.max(-rmUlt.halfZ + 2, Math.min(rmUlt.halfZ - 2, botTarget.z));
+          baseY = botTarget.y;
+        } else {
+          let bestEnemy: ServerFighter | null = null;
+          let bestDist = 5.5;
+          for (const opp of room.fighters.values()) {
+            if (opp.id === f.id || !opp.alive) continue;
+            if (Math.hypot(opp.x - f.x, opp.z - f.z) > ab.range + 2) continue;
+            const dAim = Math.hypot(opp.x - ux, opp.z - uz);
+            if (dAim < bestDist) {
+              bestDist = dAim;
+              bestEnemy = opp;
+            }
+          }
+          if (bestEnemy) {
+            ux = bestEnemy.x;
+            uz = bestEnemy.z;
+            baseY = bestEnemy.y;
+          }
+        }
+
+        const orbY = baseY + 4.0;
+        room.pendingEvents.push({
+          type: 'grow_fireball',
+          x: ux,
+          y: orbY,
+          z: uz,
+          startRadius: 0.5,
+          radius: ab.radius,
+          duration: 0.9,
+          colorHex: def.hexPrimary,
+        });
+        room.pendingBlasts.push({
+          ownerId: f.id,
+          fruitId: 'llama',
+          x: ux,
+          y: orbY,
+          z: uz,
+          radius: ab.radius,
+          damage: ab.damage,
+          knockback: ab.knockback,
+          statusEffect: 'burn',
+          statusDuration: ab.statusDuration ?? 4.8,
+          bonusMult: baseBonusMult,
+          bonusTag: bonusTag ?? 'SOL DESTRUCTOR',
+          delay: 0.55,
+          poolLife: 4.5,
+          poolDamagePerTick: 320,
+        });
+      } else {
+        const ux = Math.max(-rmUlt.halfX + 2, Math.min(rmUlt.halfX - 2, f.x + dirX * targetGroundDist));
+        const uz = Math.max(-rmUlt.halfZ + 2, Math.min(rmUlt.halfZ - 2, f.z + dirZ * targetGroundDist));
+        room.pendingEvents.push({
+          type: 'pillar',
+          x: ux,
+          y: 0,
+          z: uz,
+          radius: ab.radius * 0.72,
+          height: 24,
+          colorHex: def.hexPrimary,
+        });
+        room.pendingEvents.push({
+          type: 'ring',
+          x: ux,
+          y: 0.14,
+          z: uz,
+          radius: ab.radius,
+          colorHex: def.hexAccent,
+        });
+        room.pendingEvents.push({
+          type: 'particles',
+          x: ux,
+          y: 2.2,
+          z: uz,
+          colorHex: def.hexPrimary,
+          count: 20,
+          heavy: true,
+        });
+        if (f.fruitId === 'magma') {
+          room.pools.push({
+            id: room.nextEntityId++,
+            ownerId: f.id,
+            fruitId: f.fruitId,
+            x: ux,
+            z: uz,
+            radius: 5.5,
+            life: 5.0,
+            tickTimer: 0.15,
+            damagePerTick: 500,
+          });
+        }
         for (const opp of room.fighters.values()) {
           if (opp.id === f.id || !opp.alive) continue;
-          const dist = Math.hypot(opp.x - f.x, opp.z - f.z);
-          if (dist <= ab.radius + 1.8) {
+          const d = Math.hypot(opp.x - ux, opp.z - uz);
+          if (d <= ab.radius + 1.1) {
+            let m = baseBonusMult;
+            let tag = bonusTag ?? 'DEFINITIVA';
+            if (f.fruitId === 'luz' && !f.onGround) {
+              m *= 1.25;
+              tag = 'SOLAR +25%';
+            }
+            const len = Math.max(0.01, d);
             applyDamageServer(
               room,
               f,
               opp,
               ab.damage,
-              nx,
-              nz,
+              (opp.x - ux) / len,
+              (opp.z - uz) / len,
               ab.knockback,
-              ab.statusEffect === 'shield' ? 'burn' : ab.statusEffect,
-              ab.statusDuration ?? 1.6,
-              false
+              ab.statusEffect,
+              ab.statusDuration,
+              true,
+              m,
+              tag
             );
           }
-        }
-      }
-    } else if (ab.effect === 'ultimate_barrage') {
-      const rmUlt = getRoomMap(room);
-      const ux = Math.max(-rmUlt.halfX + 2, Math.min(rmUlt.halfX - 2, f.x + dirX * targetGroundDist));
-      const uz = Math.max(-rmUlt.halfZ + 2, Math.min(rmUlt.halfZ - 2, f.z + dirZ * targetGroundDist));
-      room.pendingEvents.push({
-        type: 'pillar',
-        x: ux,
-        y: 0,
-        z: uz,
-        radius: ab.radius * 0.72,
-        height: 24,
-        colorHex: def.hexPrimary,
-      });
-      room.pendingEvents.push({
-        type: 'ring',
-        x: ux,
-        y: 0.14,
-        z: uz,
-        radius: ab.radius,
-        colorHex: def.hexAccent,
-      });
-      room.pendingEvents.push({
-        type: 'particles',
-        x: ux,
-        y: 2.2,
-        z: uz,
-        colorHex: def.hexPrimary,
-        count: 20,
-        heavy: true,
-      });
-      if (f.fruitId === 'magma') {
-        room.pools.push({
-          id: room.nextEntityId++,
-          ownerId: f.id,
-          fruitId: f.fruitId,
-          x: ux,
-          z: uz,
-          radius: 5.5,
-          life: 5.0,
-          tickTimer: 0.15,
-          damagePerTick: 500,
-        });
-      }
-      for (const opp of room.fighters.values()) {
-        if (opp.id === f.id || !opp.alive) continue;
-        const d = Math.hypot(opp.x - ux, opp.z - uz);
-        if (d <= ab.radius + 1.1) {
-          let m = baseBonusMult;
-          let tag = bonusTag ?? 'DEFINITIVA';
-          if (f.fruitId === 'llama' && (opp.burnTimer > 0 || opp.hp < opp.maxHp * 0.4)) {
-            m *= 1.25;
-            tag = 'SOL +25%';
-          }
-          if (f.fruitId === 'luz' && !f.onGround) {
-            m *= 1.25;
-            tag = 'SOLAR +25%';
-          }
-          const len = Math.max(0.01, d);
-          applyDamageServer(
-            room,
-            f,
-            opp,
-            ab.damage,
-            (opp.x - ux) / len,
-            (opp.z - uz) / len,
-            ab.knockback,
-            ab.statusEffect,
-            ab.statusDuration,
-            true,
-            m,
-            tag
-          );
         }
       }
     }
@@ -1455,6 +2007,32 @@ function tickRoom(room: ServerRoom, dt: number): void {
     f.hitFlash = Math.max(0, f.hitFlash - dt);
     f.slowTimer = Math.max(0, f.slowTimer - dt);
     f.freezeTimer = Math.max(0, f.freezeTimer - dt);
+    if (f.fruitId === 'llama') {
+      f.freezeTimer = 0;
+      f.frostStacks = 0;
+    }
+    f.rootTimer = Math.max(0, f.rootTimer - dt);
+    f.flightTimer = Math.max(0, f.flightTimer - dt);
+    f.skateTimer = Math.max(0, f.skateTimer - dt);
+    f.magmaFloorTimer = Math.max(0, f.magmaFloorTimer - dt);
+    f.wetTimer = Math.max(0, f.wetTimer - dt);
+    const rmEdge = getRoomMap(room);
+    if (
+      f.fruitId === 'arena' &&
+      (Math.abs(f.x) >= rmEdge.halfX - 1.2 || Math.abs(f.z) >= rmEdge.halfZ - 1.2 || f.y < -0.1)
+    ) {
+      f.wetTimer = Math.max(f.wetTimer, 1.0);
+    }
+    if (f.flightTimer <= 0 && f.skateTimer <= 0 && f.magmaFloorTimer <= 0) {
+      f.flightMode = 'none';
+    }
+    if (f.fruitId === 'relampago' && f.lightningOrbs < LIGHTNING_MAX_ORBS) {
+      f.lightningOrbRechargeTimer -= dt;
+      if (f.lightningOrbRechargeTimer <= 0) {
+        f.lightningOrbs += 1;
+        f.lightningOrbRechargeTimer = LIGHTNING_ORB_RECHARGE_SEC;
+      }
+    }
     f.shieldTimer = Math.max(0, f.shieldTimer - dt);
     f.giantTimer = Math.max(0, f.giantTimer - dt);
     if (f.frostStackTimer > 0) {
@@ -1514,7 +2092,14 @@ function tickRoom(room: ServerRoom, dt: number): void {
       }
     }
 
-    if (f.freezeTimer <= 0) {
+    const isRooted = f.rootTimer > 0;
+    const isFlying = f.flightTimer > 0;
+    const isAirHold = !f.isBot && !f.onGround && f.inputHoldSkill;
+    if (isAirHold) {
+      f.vx = 0;
+      f.vz = 0;
+      f.facing = f.inputAimYaw;
+    } else if (f.freezeTimer <= 0 && !isRooted) {
       let mx = f.inputMoveX;
       let mz = f.inputMoveZ;
       const len = Math.hypot(mx, mz);
@@ -1528,13 +2113,43 @@ function tickRoom(room: ServerRoom, dt: number): void {
           f.kineticCharge = Math.min(100, f.kineticCharge + dt * 22);
         }
       }
-      const speedMod = (f.slowTimer > 0 ? 0.62 : 1.0) * (f.isBlocking ? 0.48 : 1.0);
+      const flyMult =
+        f.flightMode === 'light_flight'
+          ? 2.1
+          : f.flightMode === 'sand_tornado_flight'
+          ? 1.75
+          : f.flightMode === 'magma_mount'
+          ? 1.45
+          : f.flightMode === 'sand_flight_base'
+          ? 1.3
+          : 2.0;
+      const speedMod =
+        (f.slowTimer > 0 ? 0.62 : 1.0) *
+        (f.fruitId === 'arena' && f.wetTimer > 0 ? 0.8 : 1.0) *
+        (f.isBlocking ? 0.48 : 1.0) *
+        (isFlying ? flyMult : f.skateTimer > 0 ? 1.55 : f.magmaFloorTimer > 0 ? 1.2 : 1.0);
       const tvx = mx * f.moveSpeed * speedMod;
       const tvz = mz * f.moveSpeed * speedMod;
       if (f.dashTimer <= 0) {
-        const k = 1 - Math.exp(-(f.onGround ? 12 : 6) * dt);
+        const k = 1 - Math.exp(-(f.onGround ? 12 : 8) * dt);
         f.vx += (tvx - f.vx) * k;
         f.vz += (tvz - f.vz) * k;
+      }
+    } else if (isRooted) {
+      f.vx = 0;
+      f.vz = 0;
+    }
+    if (f.skateTimer > 0) {
+      f.trailTickTimer -= dt;
+      if (f.trailTickTimer <= 0) {
+        f.trailTickTimer = 0.28;
+        room.pools.push({ id: room.nextEntityId++, ownerId: f.id, fruitId: 'hielo', x: f.x, z: f.z, radius: 2.2, life: 2.4, tickTimer: 0.1, damagePerTick: 0 });
+      }
+    } else if (f.magmaFloorTimer > 0) {
+      f.trailTickTimer -= dt;
+      if (f.trailTickTimer <= 0) {
+        f.trailTickTimer = 0.36;
+        room.pools.push({ id: room.nextEntityId++, ownerId: f.id, fruitId: 'magma', x: f.x, z: f.z, radius: 2.3, life: 3.2, tickTimer: 0.1, damagePerTick: 200 });
       }
     }
 
@@ -1551,18 +2166,45 @@ function tickRoom(room: ServerRoom, dt: number): void {
     const blockedHoriz = Math.hypot(colRes.x - f.x, colRes.z - f.z) > 0.08;
     f.x = colRes.x;
     f.z = colRes.z;
-    if (f.isBot && blockedHoriz && f.onGround) {
+    if (f.isBot && blockedHoriz && f.onGround && !isRooted) {
       f.vy = JUMP_VEL;
       f.onGround = false;
     }
 
-    f.vy -= GRAVITY * dt;
-    f.y += f.vy * dt;
+    if (isAirHold) {
+      f.vy = 0;
+      f.onGround = false;
+    } else if (isFlying) {
+      const targetVy = Math.max(-1, Math.min(1, f.inputMoveY)) * 11;
+      const ky = 1 - Math.exp(-8 * dt);
+      f.vy += (targetVy - f.vy) * ky;
+      f.y += f.vy * dt;
+      if (f.y > 22) {
+        f.y = 22;
+        f.vy = Math.min(0, f.vy);
+      }
+      f.onGround = false;
+      f.flightTrailTimer -= dt;
+      if (f.flightTrailTimer <= 0) {
+        f.flightTrailTimer = 0.08;
+        room.pendingEvents.push({
+          type: 'particles',
+          x: f.x,
+          y: f.y + 0.3,
+          z: f.z,
+          colorHex: FRUITS[f.fruitId].hexPrimary,
+          count: 2,
+        });
+      }
+    } else {
+      f.vy -= GRAVITY * dt;
+      f.y += f.vy * dt;
+    }
     const floorY = colRes.floorY;
     if (f.y <= floorY) {
       f.y = floorY;
       f.vy = 0;
-      f.onGround = true;
+      f.onGround = !isFlying;
       f.jumpsRemaining = MAX_AIR_JUMPS;
       f.jumpCooldown = 0;
     } else {
@@ -1634,8 +2276,35 @@ function tickRoom(room: ServerRoom, dt: number): void {
       for (const opp of room.fighters.values()) {
         if (opp.id === p.ownerId || !opp.alive) continue;
         if (Math.hypot(opp.x - p.x, opp.z - p.z) <= p.radius + 0.95 && Math.abs(opp.y + 1.4 - p.y) < 2.5) {
+          if (p.isSandCoffin) {
+            const castKey = p.castId ?? p.id;
+            const already = room.sandCoffins.some((c) => c.targetId === opp.id);
+            if (!room.coffinCastHits.has(castKey) && !already) {
+              room.coffinCastHits.add(castKey);
+              room.sandCoffins.push({
+                ownerId: owner.id,
+                targetId: opp.id,
+                baseY: opp.y,
+                life: 3.0,
+                maxLife: 3.0,
+                damage: p.ability.damage,
+                knockback: p.ability.knockback,
+              });
+              owner.rootTimer = Math.max(owner.rootTimer, 0.65);
+              room.pendingEvents.push({ type: 'damage_text', x: owner.x, y: owner.y + 3.2, z: owner.z, text: 'SELF-LAG 0.65s', colorCss: '#fde68a' });
+              room.pendingEvents.push({ type: 'damage_text', x: opp.x, y: opp.y + 3.4, z: opp.z, text: '¡ATRAPADO!', subText: 'Sand Coffin 3s', colorCss: '#d9b36c' });
+            }
+            directHitId = opp.id;
+            hit = true;
+            break;
+          }
+          if (p.isDeepSandOrb) {
+            directHitId = opp.id;
+            hit = true;
+            break;
+          }
           const spd = Math.max(0.1, Math.hypot(p.vx, p.vz));
-          applyDamageServer(
+          const landed = applyDamageServer(
             room,
             owner,
             opp,
@@ -1645,11 +2314,19 @@ function tickRoom(room: ServerRoom, dt: number): void {
             p.ability.knockback,
             p.ability.statusEffect,
             p.ability.statusDuration,
-            p.ability.slot === 'C',
+            p.ability.slot === 'C' || Boolean(p.breaksHaki),
             p.damageMult,
             undefined,
-            p.burnTickDamage
+            p.burnTickDamage,
+            p.breaksGuard || p.breaksHaki || p.launchUp
+              ? { breakGuard: p.breaksGuard, breakHaki: p.breaksHaki, launchUp: p.launchUp }
+              : undefined
           );
+          if (landed && p.stunDuration) {
+            opp.rootTimer = Math.max(opp.rootTimer, p.stunDuration);
+          }
+          p.breaksGuard = false;
+          p.breaksHaki = false;
           directHitId = opp.id;
           hit = true;
           break;
@@ -1659,7 +2336,27 @@ function tickRoom(room: ServerRoom, dt: number): void {
 
     const hitWall = isPointInsideMapCollider(getRoomMap(room), p.x, p.y, p.z, Math.max(0.2, p.radius * 0.4));
     if (hit || hitWall || p.life <= 0 || (p.y <= 0.12 && p.vy < 0)) {
-      if (p.explodeRadius) {
+      if (p.isDeepSandOrb) {
+        room.pendingBlasts.push({
+          ownerId: p.ownerId,
+          fruitId: p.fruitId,
+          x: p.x,
+          y: Math.max(0.5, p.y),
+          z: p.z,
+          radius: p.ability.radius,
+          damage: p.ability.damage,
+          knockback: p.ability.knockback,
+          statusEffect: 'slow',
+          statusDuration: 2.5,
+          bonusMult: p.damageMult,
+          bonusTag: 'DEEP SAND',
+          delay: 0.02,
+          poolLife: 0,
+          poolDamagePerTick: 0,
+          colorHex: 0xa855f7,
+          telegraph: true,
+        });
+      } else if (!p.isSandCoffin && p.explodeRadius) {
         room.pendingEvents.push({
           type: 'ring',
           x: p.x,
@@ -1701,7 +2398,7 @@ function tickRoom(room: ServerRoom, dt: number): void {
             }
           }
         }
-      } else {
+      } else if (!p.isSandCoffin) {
         room.pendingEvents.push({
           type: 'particles',
           x: p.x,
@@ -1712,6 +2409,140 @@ function tickRoom(room: ServerRoom, dt: number): void {
         });
       }
       room.projectiles.splice(i, 1);
+    }
+  }
+
+  // Update Sand Coffins (Arena X)
+  for (let i = room.sandCoffins.length - 1; i >= 0; i--) {
+    const c = room.sandCoffins[i];
+    c.life -= dt;
+    const target = room.fighters.get(c.targetId);
+    const owner = room.fighters.get(c.ownerId);
+    if (!target || !target.alive) {
+      room.sandCoffins.splice(i, 1);
+      continue;
+    }
+    const prog = 1 - Math.max(0, c.life / c.maxLife);
+    target.y = c.baseY + Math.sin(Math.min(1, prog * 1.15) * Math.PI * 0.5) * 4.0;
+    target.vx = 0;
+    target.vy = 0;
+    target.vz = 0;
+    target.rootTimer = Math.max(target.rootTimer, 0.2);
+    target.onGround = false;
+    if (c.life <= 0) {
+      room.pendingEvents.push({ type: 'ring', x: target.x, y: Math.max(0.2, target.y), z: target.z, radius: 4.6, colorHex: 0xfde68a });
+      room.pendingEvents.push({ type: 'particles', x: target.x, y: target.y + 1.2, z: target.z, colorHex: 0xd9b36c, count: 16, heavy: true });
+      if (owner) {
+        for (const opp of room.fighters.values()) {
+          if (opp.id === c.ownerId || !opp.alive) continue;
+          const d = Math.hypot(opp.x - target.x, opp.z - target.z);
+          if (d <= 4.8 && Math.abs(opp.y - target.y) < 4.5) {
+            const len = Math.max(0.01, d);
+            applyDamageServer(room, owner, opp, c.damage, (opp.x - target.x) / len, (opp.z - target.z) / len, c.knockback, 'slow', 1.8, true);
+          }
+        }
+      }
+      room.sandCoffins.splice(i, 1);
+    }
+  }
+
+  // Update Sandstorms (Arena C)
+  for (let i = room.sandTornadoes.length - 1; i >= 0; i--) {
+    const t = room.sandTornadoes[i];
+    t.life -= dt;
+    t.tickTimer -= dt;
+    t.x += t.vx * dt;
+    t.z += t.vz * dt;
+    if (t.tickTimer <= 0) {
+      t.tickTimer = 0.42;
+      room.pendingEvents.push({ type: 'ring', x: t.x, y: Math.max(0.16, t.y + 0.5), z: t.z, radius: t.radius * 0.72, colorHex: 0xd9b36c });
+      const owner = room.fighters.get(t.ownerId);
+      if (owner) {
+        for (const opp of room.fighters.values()) {
+          if (opp.id === t.ownerId || !opp.alive) continue;
+          const d = Math.hypot(opp.x - t.x, opp.z - t.z);
+          if (d <= t.radius && Math.abs(opp.y - t.y) < 7.5) {
+            const len = Math.max(0.01, d);
+            const landed = applyDamageServer(room, owner, opp, t.damagePerTick, (opp.x - t.x) / len, (opp.z - t.z) / len, 3.5, 'slow', 1.0, false);
+            if (landed) {
+              opp.rootTimer = Math.max(opp.rootTimer, 0.45);
+              opp.vy = Math.max(opp.vy, 4.2);
+              opp.onGround = false;
+            }
+          }
+        }
+      }
+    }
+    if (t.life <= 0 || isPointInsideMapCollider(getRoomMap(room), t.x, t.y + 1.5, t.z, 1.0)) {
+      room.sandTornadoes.splice(i, 1);
+    }
+  }
+
+  // Update delayed blasts (Fire V explosion -> burn + ground fire pool)
+  for (let i = room.pendingBlasts.length - 1; i >= 0; i--) {
+    const b = room.pendingBlasts[i];
+    b.delay -= dt;
+    if (b.delay <= 0) {
+      room.pendingBlasts.splice(i, 1);
+      const owner = room.fighters.get(b.ownerId);
+      const def = FRUITS[b.fruitId];
+      const blastColor = b.colorHex ?? def.hexPrimary;
+      if (b.telegraph) {
+        room.pendingEvents.push({ type: 'pillar', x: b.x, y: 0, z: b.z, radius: b.radius * 0.55, height: 22, colorHex: blastColor });
+      }
+      room.pendingEvents.push({
+        type: 'ring',
+        x: b.x,
+        y: 0.14,
+        z: b.z,
+        radius: b.radius * 1.15,
+        colorHex: b.colorHex ? 0xc084fc : def.hexAccent,
+      });
+      room.pendingEvents.push({
+        type: 'particles',
+        x: b.x,
+        y: b.y,
+        z: b.z,
+        colorHex: blastColor,
+        count: 20,
+        heavy: true,
+      });
+      if (b.poolLife > 0) {
+        room.pools.push({
+          id: room.nextEntityId++,
+          ownerId: b.ownerId,
+          fruitId: b.fruitId,
+          x: b.x,
+          z: b.z,
+          radius: b.radius,
+          life: b.poolLife,
+          tickTimer: 0.25,
+          damagePerTick: b.poolDamagePerTick,
+        });
+      }
+      if (owner) {
+        for (const opp of room.fighters.values()) {
+          if (opp.id === b.ownerId || !opp.alive) continue;
+          const d = Math.hypot(opp.x - b.x, opp.z - b.z);
+          if (d <= b.radius + 1.2 && Math.abs(opp.y + 1.4 - b.y) < b.radius + 3.6) {
+            const len = Math.max(0.01, d);
+            applyDamageServer(
+              room,
+              owner,
+              opp,
+              b.damage,
+              (opp.x - b.x) / len,
+              (opp.z - b.z) / len,
+              b.knockback,
+              b.statusEffect,
+              b.statusDuration,
+              true,
+              b.bonusMult,
+              b.bonusTag
+            );
+          }
+        }
+      }
     }
   }
 
@@ -1728,19 +2559,26 @@ function tickRoom(room: ServerRoom, dt: number): void {
           if (opp.id === h.ownerId || !opp.alive) continue;
           const dist = Math.hypot(opp.x - h.x, opp.z - h.z);
           if (dist <= h.radius && opp.y < 1.2) {
-            const len = Math.max(0.01, dist);
-            applyDamageServer(
-              room,
-              owner,
-              opp,
-              h.damagePerTick,
-              (opp.x - h.x) / len,
-              (opp.z - h.z) / len,
-              3.2,
-              'burn',
-              2.0,
-              false
-            );
+            if (h.fruitId === 'hielo') {
+              opp.slowTimer = Math.max(opp.slowTimer, 1.2);
+              if (opp.fruitId === 'arena') {
+                opp.wetTimer = Math.max(opp.wetTimer, 2.0);
+              }
+            } else {
+              const len = Math.max(0.01, dist);
+              applyDamageServer(
+                room,
+                owner,
+                opp,
+                h.damagePerTick,
+                (opp.x - h.x) / len,
+                (opp.z - h.z) / len,
+                3.2,
+                'burn',
+                2.0,
+                false
+              );
+            }
           }
         }
       }
@@ -1798,6 +2636,14 @@ function tickRoom(room: ServerRoom, dt: number): void {
     burnTimer: Number(f.burnTimer.toFixed(2)),
     slowTimer: Number(f.slowTimer.toFixed(2)),
     freezeTimer: Number(f.freezeTimer.toFixed(2)),
+    rootTimer: Number(f.rootTimer.toFixed(2)),
+    flightTimer: Number(f.flightTimer.toFixed(2)),
+    flightMode: f.flightMode,
+    skateTimer: Number(f.skateTimer.toFixed(2)),
+    magmaFloorTimer: Number(f.magmaFloorTimer.toFixed(2)),
+    wetTimer: Number(f.wetTimer.toFixed(2)),
+    lightningOrbs: f.fruitId === 'relampago' ? f.lightningOrbs : undefined,
+    awakened: f.awakened,
     shieldTimer: Number(f.shieldTimer.toFixed(2)),
     giantTimer: Number(f.giantTimer.toFixed(2)),
     heatStacks: f.heatStacks,
@@ -1883,6 +2729,10 @@ function startRoomMatch(room: ServerRoom): void {
   room.matchElapsed = 0;
   room.projectiles = [];
   room.pools = [];
+  room.pendingBlasts = [];
+  room.sandCoffins = [];
+  room.sandTornadoes = [];
+  room.coffinCastHits.clear();
   room.pendingEvents = [
     { type: 'announcement', x: 0, y: 0, z: 0, text: '¡A LUCHAR!' },
   ];
@@ -1973,6 +2823,10 @@ async function bootstrap(): Promise<void> {
             fighters: new Map(),
             projectiles: [],
             pools: [],
+            pendingBlasts: [],
+            sandCoffins: [],
+            sandTornadoes: [],
+            coffinCastHits: new Set(),
             pendingEvents: [],
             timerSec: MATCH_DURATION_SEC,
             matchElapsed: 0,
@@ -2086,9 +2940,14 @@ async function bootstrap(): Promise<void> {
           if (!meta.roomCode) return;
           const room = rooms.get(meta.roomCode);
           if (!room) return;
+          if (room.hostId !== meta.playerId && room.status !== 'finished') return;
           room.status = 'lobby';
           room.projectiles = [];
           room.pools = [];
+          room.pendingBlasts = [];
+          room.sandCoffins = [];
+          room.sandTornadoes = [];
+          room.coffinCastHits.clear();
           broadcastRoom(room, { type: 'room_state', room: toRoomPayload(room) });
         } else if (msg.type === 'input') {
           if (!meta.roomCode) return;
@@ -2097,19 +2956,21 @@ async function bootstrap(): Promise<void> {
           const f = room.fighters.get(meta.playerId);
           if (!f || !f.alive) return;
           f.inputMoveX = Number(msg.moveX) || 0;
+          f.inputMoveY = Number(msg.moveY) || 0;
+          f.inputHoldSkill = Boolean(msg.holdSkill);
           f.inputMoveZ = Number(msg.moveZ) || 0;
           f.inputAimYaw = Number(msg.aimYaw) || f.facing;
           if (typeof msg.aimX === 'number' && Number.isFinite(msg.aimX)) f.inputAimX = msg.aimX;
           if (typeof msg.aimY === 'number' && Number.isFinite(msg.aimY)) f.inputAimY = msg.aimY;
           if (typeof msg.aimZ === 'number' && Number.isFinite(msg.aimZ)) f.inputAimZ = msg.aimZ;
-          f.isBlocking = false;
+          f.isBlocking = Boolean(msg.block) && f.energy >= BLOCK_MIN_ENERGY;
         } else if (msg.type === 'action') {
           if (!meta.roomCode) return;
           const room = rooms.get(meta.roomCode);
           if (!room || room.status !== 'playing') return;
           const f = room.fighters.get(meta.playerId);
           if (!f || !f.alive) return;
-          const action = String(msg.action || '') as 'jump' | 'dash' | 'melee' | 'skill' | 'flash_step' | 'haki';
+          const action = String(msg.action || '') as 'jump' | 'dash' | 'melee' | 'skill' | 'flash_step' | 'haki' | 'toggle_awakening';
           const slot =
             msg.slot === 'Z' ||
             msg.slot === 'X' ||
@@ -2127,7 +2988,8 @@ async function bootstrap(): Promise<void> {
             Number.isFinite(msg.aimZ)
               ? { x: msg.aimX, y: msg.aimY, z: msg.aimZ }
               : undefined;
-          handleActionServer(room, f, action, slot, manualAim);
+          const chargeRatio = typeof msg.chargeRatio === 'number' && Number.isFinite(msg.chargeRatio) ? msg.chargeRatio : 0;
+          handleActionServer(room, f, action, slot, manualAim, chargeRatio);
         }
       } catch {
         // ignore bad payloads

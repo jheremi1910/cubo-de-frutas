@@ -24,6 +24,8 @@ export class ArenaNetClient {
   private ws: WebSocket | null = null;
   private callbacks: NetCallbacks;
   private reconnectTimer = 0;
+  private reconnectAttempt = 0;
+  private hasOpenedOnce = false;
   private intentionalClose = false;
   private currentRoomCode: string | null = null;
   private lastJoinPayload: { name: string; fruitId: FruitId; masteryLevel: number } | null = null;
@@ -32,19 +34,59 @@ export class ArenaNetClient {
     this.callbacks = callbacks;
   }
 
+  private getConfiguredWsUrl(): string | null {
+    const envUrl = (
+      import.meta as unknown as { env?: Record<string, string | undefined> }
+    ).env?.VITE_WS_URL?.trim();
+    return envUrl ? envUrl : null;
+  }
+
+  private resolveWsUrl(): string | null {
+    const envUrl = this.getConfiguredWsUrl();
+    if (envUrl) return envUrl;
+    if (typeof window === 'undefined') return null;
+    const { protocol, hostname, port, host } = window.location;
+    // Skip implicit local /ws connections inside file://, Android WebView, Capacitor, or APK wrappers.
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const isEmbeddedWebView =
+      protocol === 'file:' ||
+      protocol === 'capacitor:' ||
+      protocol === 'content:' ||
+      protocol === 'about:' ||
+      hostname === 'appassets.androidplatform.net' ||
+      ((hostname === 'localhost' || hostname === '127.0.0.1') && !port) ||
+      /; wv\)/i.test(ua);
+    if (isEmbeddedWebView || !host) {
+      return null;
+    }
+    const wsProtocol = protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${wsProtocol}//${host}/ws`;
+  }
+
   public connect(): void {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const url = this.resolveWsUrl();
+    if (!url) {
+      this.callbacks.onStatusChange('disconnected');
       return;
     }
     this.intentionalClose = false;
     this.callbacks.onStatusChange('connecting');
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(url);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.callbacks.onStatusChange('disconnected');
+      return;
+    }
     this.ws = ws;
 
     ws.onopen = () => {
+      this.hasOpenedOnce = true;
+      this.reconnectAttempt = 0;
       this.callbacks.onStatusChange('connected');
       if (this.currentRoomCode && this.lastJoinPayload) {
         this.send({
@@ -90,10 +132,15 @@ export class ArenaNetClient {
     ws.onclose = () => {
       this.ws = null;
       this.callbacks.onStatusChange('disconnected');
-      if (!this.intentionalClose) {
-        window.clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 1600);
+      if (this.intentionalClose) return;
+      // Avoid endless reconnect loops when running a static build without VITE_WS_URL or live server.
+      if (!this.getConfiguredWsUrl() && !this.hasOpenedOnce && this.reconnectAttempt >= 1) {
+        return;
       }
+      window.clearTimeout(this.reconnectTimer);
+      const delay = Math.min(10000, 1600 * Math.pow(1.6, this.reconnectAttempt));
+      this.reconnectAttempt = Math.min(5, this.reconnectAttempt + 1);
+      this.reconnectTimer = window.setTimeout(() => this.connect(), delay);
     };
 
     ws.onerror = () => {
@@ -179,24 +226,28 @@ export class ArenaNetClient {
     this.send({
       type: 'input',
       moveX: Number(input.moveX.toFixed(3)),
+      moveY: input.moveY !== undefined ? Number(input.moveY.toFixed(3)) : 0,
       moveZ: Number(input.moveZ.toFixed(3)),
       aimYaw: Number(input.aimYaw.toFixed(3)),
       aimX: input.aimX !== undefined ? Number(input.aimX.toFixed(2)) : undefined,
       aimY: input.aimY !== undefined ? Number(input.aimY.toFixed(2)) : undefined,
       aimZ: input.aimZ !== undefined ? Number(input.aimZ.toFixed(2)) : undefined,
       block: input.block,
+      holdSkill: Boolean(input.holdSkill),
     });
   }
 
   public sendAction(
     action: CombatAction,
     slot?: AbilitySlot,
-    aim?: { x: number; y: number; z: number }
+    aim?: { x: number; y: number; z: number },
+    chargeRatio = 0
   ): void {
     this.send({
       type: 'action',
       action,
       slot,
+      chargeRatio: Number(Math.max(0, Math.min(1, chargeRatio)).toFixed(2)),
       aimX: aim ? Number(aim.x.toFixed(2)) : undefined,
       aimY: aim ? Number(aim.y.toFixed(2)) : undefined,
       aimZ: aim ? Number(aim.z.toFixed(2)) : undefined,

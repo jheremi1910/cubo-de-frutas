@@ -132,6 +132,11 @@ class SoundEngine {
         this.playTone(1040, 420, 0.16, 'sine', 0.12);
         this.playTone(1560, 880, 0.12, 'triangle', 0.07, 0.03);
         break;
+      case 'arena':
+        this.playNoiseBurst(0.28, 720, 0.14);
+        this.playTone(220, 95, 0.24, 'triangle', 0.1);
+        this.playTone(360, 180, 0.18, 'sine', 0.06, 0.04);
+        break;
     }
   }
 

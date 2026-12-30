@@ -16,6 +16,8 @@ interface MatchHudProps {
   onZoom: (delta: number) => void;
   onResetCamera: () => void;
   onTriggerSkill: (slot: AbilitySlot) => void;
+  onSkillHoldStart?: (slot: AbilitySlot) => void;
+  onSkillHoldEnd?: (slot: AbilitySlot) => void;
   onAction: (action: CombatAction, slot?: AbilitySlot) => void;
   onResetDummyStats?: () => void;
   interruptToken?: number;
@@ -37,6 +39,8 @@ export function MatchHud({
   onZoom,
   onResetCamera,
   onTriggerSkill,
+  onSkillHoldStart,
+  onSkillHoldEnd,
   onAction,
   onResetDummyStats,
   interruptToken = 0,
@@ -49,6 +53,8 @@ export function MatchHud({
   const [heldSkillSlots, setHeldSkillSlots] = useState<Partial<Record<AbilitySlot, boolean>>>({});
   const onTriggerSkillRef = useRef(onTriggerSkill);
   onTriggerSkillRef.current = onTriggerSkill;
+  const onSkillHoldEndRef = useRef(onSkillHoldEnd);
+  onSkillHoldEndRef.current = onSkillHoldEnd;
   const lastInterruptRef = useRef(interruptToken);
 
   useEffect(() => {
@@ -59,7 +65,8 @@ export function MatchHud({
     heldSkillPointers.current.clear();
     setHeldSkillSlots({});
     for (const slot of slots) {
-      onTriggerSkillRef.current(slot);
+      if (onSkillHoldEndRef.current) onSkillHoldEndRef.current(slot);
+      else onTriggerSkillRef.current(slot);
     }
   }, [interruptToken]);
 
@@ -74,6 +81,7 @@ export function MatchHud({
     e.currentTarget.setPointerCapture(e.pointerId);
     heldSkillPointers.current.set(e.pointerId, slot);
     syncHeldSlots();
+    onSkillHoldStart?.(slot);
   };
 
   const handleSkillPointerUp = (slot: AbilitySlot, e: React.PointerEvent<HTMLButtonElement>) => {
@@ -83,7 +91,8 @@ export function MatchHud({
     heldSkillPointers.current.delete(e.pointerId);
     syncHeldSlots();
     if (held === slot) {
-      onTriggerSkill(slot);
+      if (onSkillHoldEnd) onSkillHoldEnd(slot);
+      else onTriggerSkill(slot);
     }
   };
 
@@ -94,7 +103,7 @@ export function MatchHud({
   };
 
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-3 sm:p-4">
+    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] sm:p-4">
       {/* Fixed Center Manual Aim Crosshair */}
       <div
         aria-hidden="true"
@@ -137,6 +146,17 @@ export function MatchHud({
             }}
           />
         </div>
+        {local && local.chargingLabel && (local.chargeRatio ?? 0) > 0 && (
+          <div className="mt-2 w-28 -ml-10 bg-slate-950/90 border border-amber-300/70 rounded-full p-0.5">
+            <div
+              className="h-1.5 rounded-full bg-amber-300 transition-[width] duration-75"
+              style={{ width: `${Math.round((local.chargeRatio ?? 0) * 100)}%` }}
+            />
+            <div className="text-[9px] text-amber-200 font-bold text-center whitespace-nowrap mt-0.5 drop-shadow">
+              {local.chargingLabel}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Top Strip: 4-player compact scoreboard + center timer + utility icons */}
@@ -148,7 +168,7 @@ export function MatchHud({
             return (
               <div
                 key={f.id}
-                className={`w-[132px] sm:w-[152px] px-2.5 py-1.5 rounded-lg border ${
+                className={`w-[114px] sm:w-[152px] px-2 sm:px-2.5 py-1.5 rounded-lg border ${
                   f.alive
                     ? f.isLocal
                       ? 'bg-slate-950/90 border-sky-400/90'
@@ -440,7 +460,7 @@ export function MatchHud({
               />
             </div>
             <div className="flex items-center justify-between gap-2 text-[11px] mt-1 min-h-[1rem]">
-              <span className="text-amber-300 font-medium">
+              <span className={`${local.isWet ? 'text-sky-300' : 'text-amber-300'} font-medium`}>
                 {local.conditionChargeLabel || local.activeStatus || (local.isBlocking ? 'Bloqueando' : '')}
               </span>
               {local.comboCount >= 2 && (
@@ -449,6 +469,29 @@ export function MatchHud({
                 </span>
               )}
             </div>
+            {local.fruitId === 'relampago' && local.lightningMaxOrbs !== undefined && (
+              <div className="flex items-center gap-1.5 mt-1.5">
+                <span className="text-[10px] font-bold text-yellow-300">Orbes</span>
+                <div className="flex items-center gap-1">
+                  {Array.from({ length: local.lightningMaxOrbs }).map((_, idx) => {
+                    const active = idx < (local.lightningOrbs ?? 0);
+                    return (
+                      <span
+                        key={idx}
+                        className={`w-3 h-3 rounded-full border transition-colors ${
+                          active
+                            ? 'bg-yellow-300 border-white shadow-[0_0_6px_rgba(253,224,71,0.9)]'
+                            : 'bg-slate-900 border-slate-600'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+                <span className="text-[10px] font-mono-nums text-slate-300 ml-auto">
+                  {local.lightningOrbs ?? 0}/{local.lightningMaxOrbs}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Center Skill Dock + Jump & Dash Buttons */}
@@ -461,6 +504,9 @@ export function MatchHud({
                 const isUlt = slot === 'V';
                 const isMove = slot === 'B';
                 const isHeld = Boolean(heldSkillSlots[slot]);
+                const noOrbs = local.fruitId === 'relampago' && isMove && (local.lightningOrbs ?? 0) < 1;
+                const canUse = ready && !noOrbs;
+                const keyBadge = isMove ? 'F·B' : `${slot}·${idx + 1}`;
                 return (
                   <button
                     key={slot}
@@ -468,11 +514,11 @@ export function MatchHud({
                     onPointerDown={(e) => handleSkillPointerDown(slot, e)}
                     onPointerUp={(e) => handleSkillPointerUp(slot, e)}
                     onPointerCancel={handleSkillPointerCancel}
-                    title={`${slot} (${idx + 1}): ${ab.name} — Se activa al soltar · ${ab.conditionText}`}
-                    className={`min-w-[66px] max-w-[84px] px-2 py-1.5 rounded-lg border text-left transition-all cursor-pointer ${
+                    title={`${keyBadge}: ${ab.name} — Se activa al soltar · ${ab.conditionText}`}
+                    className={`min-w-[66px] max-w-[88px] px-2 py-1.5 rounded-lg border text-left transition-all cursor-pointer ${
                       isHeld ? 'scale-95 ring-2 ring-white ' : ''
                     }${
-                      ready
+                      canUse
                         ? isUlt
                           ? 'bg-slate-800 border-amber-400 text-white hover:border-amber-200'
                           : isMove
@@ -484,11 +530,11 @@ export function MatchHud({
                     <div className="flex items-center justify-between text-[10px] font-mono-nums gap-1">
                       <span
                         className="font-bold"
-                        style={{ color: ready ? (isUlt ? '#fbbf24' : localFruit.primaryColor) : '#64748b' }}
+                        style={{ color: canUse ? (isUlt ? '#fbbf24' : localFruit.primaryColor) : '#64748b' }}
                       >
-                        {slot}·{idx + 1}
+                        {keyBadge}
                       </span>
-                      <span>{cd > 0 ? `${cd.toFixed(1)}s` : `${ab.energyCost}E`}</span>
+                      <span>{cd > 0 ? `${cd.toFixed(1)}s` : noOrbs ? '0⚡' : `${ab.energyCost}E`}</span>
                     </div>
                     <div className="text-[11px] font-semibold truncate mt-0.5">{ab.name}</div>
                   </button>
@@ -578,9 +624,44 @@ export function MatchHud({
                   {local.hakiActive ? 'Haki ON' : 'Haki E'}
                 </div>
               </button>
+
+              {/* Awakening / Improved Flight Mode Toggle (G) for Magma, Luz & Arena */}
+              {(local.fruitId === 'magma' || local.fruitId === 'luz' || local.fruitId === 'arena') && (
+                <button
+                  type="button"
+                  onClick={() => onAction('toggle_awakening')}
+                  title={
+                    local.fruitId === 'magma'
+                      ? 'G: Alternar Piso de Magma (Base) o Montura Aérea con hiper-armadura (Despertado)'
+                      : local.fruitId === 'arena'
+                      ? 'G: Alternar Sand Flight (Base) o Tornado Flight (Despertado)'
+                      : 'G: Alternar Vuelo giro limitado (Base) o Vuelo ágil (Mejorado)'
+                  }
+                  className={`min-w-[66px] px-2 py-1.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                    local.awakened
+                      ? 'bg-amber-500/25 border-amber-300 text-amber-200'
+                      : 'bg-slate-800 border-slate-500 text-slate-200 hover:border-amber-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[10px] font-mono-nums gap-1">
+                    <span className="font-bold">G</span>
+                    <span>{local.awakened ? 'ON' : 'OFF'}</span>
+                  </div>
+                  <div className="text-[11px] font-semibold leading-tight mt-0.5 truncate">
+                    {local.fruitId === 'magma' || local.fruitId === 'arena'
+                      ? local.awakened
+                        ? 'Despert.'
+                        : 'Base'
+                      : local.awakened
+                      ? 'Mejorado'
+                      : 'Base'}
+                  </div>
+                </button>
+              )}
             </div>
             <div className="text-[11px] text-white/90 font-medium drop-shadow text-center">
-              WASD mover · Espacio salto ({local.jumpsRemaining}/{local.maxJumps}) · Q dash (0.2s) · R paso 10m (12s) · E haki ({local.hakiDodges}/{local.hakiMaxDodges}) · J golpe · Z/X/C/V/B poderes
+              WASD mover · Espacio salto ({local.jumpsRemaining}/{local.maxJumps}) · Q dash · R paso 10m · E haki ({local.hakiDodges}/{local.hakiMaxDodges}) · Clic/J M1 · Z/X/C/V/F poderes
+              {(local.fruitId === 'magma' || local.fruitId === 'luz' || local.fruitId === 'arena') ? ' · G modo' : ''}
             </div>
           </div>
 

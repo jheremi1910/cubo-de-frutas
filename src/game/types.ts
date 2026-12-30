@@ -1,12 +1,19 @@
 import type { MapId } from './maps';
 
-export type FruitId = 'llama' | 'hielo' | 'luz' | 'relampago' | 'buda' | 'magma';
+export type FruitId = 'llama' | 'hielo' | 'luz' | 'relampago' | 'buda' | 'magma' | 'arena';
 
 export type AbilitySlot = 'Z' | 'X' | 'C' | 'V' | 'B';
 
 export const ABILITY_SLOTS: AbilitySlot[] = ['Z', 'X', 'C', 'V', 'B'];
 
-export type CombatAction = 'jump' | 'dash' | 'melee' | 'skill' | 'flash_step' | 'haki';
+export type CombatAction =
+  | 'jump'
+  | 'dash'
+  | 'melee'
+  | 'skill'
+  | 'flash_step'
+  | 'haki'
+  | 'toggle_awakening';
 
 export type GameMode = 'online' | 'practice';
 
@@ -38,7 +45,19 @@ export interface FruitAbility {
     | 'volley'
     | 'blink'
     | 'flight_dash'
-    | 'ultimate_barrage';
+    | 'ultimate_barrage'
+    | 'fire_sphere'
+    | 'ice_wave'
+    | 'pull_orb'
+    | 'charge_beam'
+    | 'multi_dash_finisher'
+    | 'telegraph_strike'
+    | 'charge_sphere'
+    | 'meteor_rain'
+    | 'sand_blade'
+    | 'sand_coffin'
+    | 'sand_tornado'
+    | 'deep_sand';
   statusEffect?: 'burn' | 'slow' | 'freeze' | 'shield' | 'giant' | 'none';
   statusDuration?: number;
 }
@@ -162,6 +181,21 @@ export interface FighterHudState {
   isGiant: boolean;
   isFrozen: boolean;
   isBurning: boolean;
+  isWet?: boolean;
+  lightningOrbs?: number;
+  lightningMaxOrbs?: number;
+  awakened?: boolean;
+  chargeRatio?: number;
+  chargingLabel?: string | null;
+  movementMode?:
+    | 'none'
+    | 'ice_skate'
+    | 'magma_floor'
+    | 'magma_mount'
+    | 'light_flight'
+    | 'fire_flight'
+    | 'sand_tornado_flight'
+    | 'sand_flight_base';
   screenX?: number;
   screenY?: number;
   onScreen?: boolean;
@@ -283,6 +317,14 @@ export interface NetFighterSnapshot {
   burnTimer: number;
   slowTimer: number;
   freezeTimer: number;
+  rootTimer?: number;
+  flightTimer?: number;
+  flightMode?: FighterHudState['movementMode'];
+  skateTimer?: number;
+  magmaFloorTimer?: number;
+  wetTimer?: number;
+  lightningOrbs?: number;
+  awakened?: boolean;
   shieldTimer: number;
   giantTimer: number;
   heatStacks: number;
@@ -313,7 +355,16 @@ export interface NetPoolSnapshot {
 }
 
 export interface NetVfxEvent {
-  type: 'particles' | 'ring' | 'pillar' | 'beam' | 'damage_text' | 'sfx' | 'announcement';
+  type:
+    | 'particles'
+    | 'ring'
+    | 'pillar'
+    | 'beam'
+    | 'fire_sphere'
+    | 'grow_fireball'
+    | 'damage_text'
+    | 'sfx'
+    | 'announcement';
   x: number;
   y: number;
   z: number;
@@ -321,7 +372,9 @@ export interface NetVfxEvent {
   endY?: number;
   endZ?: number;
   radius?: number;
+  startRadius?: number;
   height?: number;
+  duration?: number;
   colorHex?: number;
   colorCss?: string;
   count?: number;
@@ -349,10 +402,12 @@ export interface AimPoint {
 
 export interface PlayerInputState {
   moveX: number; // world-space normalized X after camera rotation
+  moveY?: number; // vertical input for flight (+1 ascend, -1 descend)
   moveZ: number; // world-space normalized Z after camera rotation
   aimYaw: number;
   aimX?: number;
   aimY?: number;
   aimZ?: number;
   block: boolean;
+  holdSkill?: boolean;
 }

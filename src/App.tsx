@@ -196,7 +196,8 @@ export default function App() {
         onHudUpdate: (snapshot) => setHud(snapshot),
         onMatchEnd: (result) => recordMatchEnd(result, 'practice'),
         onSendInput: (input) => netRef.current?.sendInput(input),
-        onSendAction: (action, fruitSlot, aim) => netRef.current?.sendAction(action, fruitSlot, aim),
+        onSendAction: (action, fruitSlot, aim, chargeRatio) =>
+          netRef.current?.sendAction(action, fruitSlot, aim, chargeRatio),
         onInterruptHeldSkills: () => setSkillInterruptToken((t) => t + 1),
       }
     );
@@ -288,8 +289,15 @@ export default function App() {
   };
 
   const handleCreateRoom = () => {
-    setNetError(null);
     soundEngine.uiClick();
+    if (netStatus !== 'connected') {
+      netRef.current?.connect();
+      setNetError(
+        'Servidor online no disponible en modo local. Puedes jugar Práctica offline o configurar VITE_WS_URL.'
+      );
+      return;
+    }
+    setNetError(null);
     netRef.current?.createRoom(
       activeSlot.playerName,
       activeSlot.selectedFruit,
@@ -301,8 +309,15 @@ export default function App() {
   };
 
   const handleJoinRoom = (code: string) => {
-    setNetError(null);
     soundEngine.uiClick();
+    if (netStatus !== 'connected') {
+      netRef.current?.connect();
+      setNetError(
+        'Servidor online no disponible en modo local. Puedes jugar Práctica offline o configurar VITE_WS_URL.'
+      );
+      return;
+    }
+    setNetError(null);
     netRef.current?.joinRoom(
       code,
       activeSlot.playerName,
@@ -455,6 +470,8 @@ export default function App() {
             onZoom={(delta) => engineRef.current?.zoomCamera(delta)}
             onResetCamera={() => engineRef.current?.resetCamera()}
             onTriggerSkill={handleTriggerSkill}
+            onSkillHoldStart={(slot) => engineRef.current?.beginSkillHold(slot)}
+            onSkillHoldEnd={(slot) => engineRef.current?.endSkillHold(slot)}
             onAction={(action, slot) => engineRef.current?.triggerAction(action, slot)}
             onResetDummyStats={() => engineRef.current?.resetDummyStats()}
             interruptToken={skillInterruptToken}
@@ -468,6 +485,8 @@ export default function App() {
               onCameraZoom={(ddist) => engineRef.current?.zoomCamera(ddist)}
               onCameraReset={() => engineRef.current?.resetCamera()}
               onAction={(action, slot) => engineRef.current?.triggerAction(action, slot)}
+              onSkillHoldStart={(slot) => engineRef.current?.beginSkillHold(slot)}
+              onSkillHoldEnd={(slot) => engineRef.current?.endSkillHold(slot)}
               interruptToken={skillInterruptToken}
             />
           )}
